@@ -64,7 +64,17 @@ namespace MountedNPCCombatVR {
 	
 	// Sheathe Transition Time - seconds to wait for sheathe animation before equipping new weapon
 	extern float SheatheTransitionTime;
-	
+
+	// Weapon Switch Hysteresis - a rider holding a melee weapon only switches back to the bow
+	// once the target is at least (switch distance + this value) away. Prevents melee/bow
+	// flapping when a target hovers around the switch distance.
+	extern float WeaponSwitchHysteresis;
+
+	// Minimum Weapon Hold Time - seconds a rider keeps a weapon after a switch before another
+	// switch is allowed. Survives target changes and disengage/re-engage cycles.
+	// Forced switches (bow at melee range) use the smaller of this and 1 second.
+	extern float MinWeaponHoldTime;
+
 	// ============================================
 	// MOUNT ROTATION SETTINGS
 	// ============================================
@@ -380,7 +390,25 @@ namespace MountedNPCCombatVR {
 	// Distance within which NPCs will re-engage with player after losing combat state
 	// Only applies to hostile NPCs
 	extern float ReEngageDistance;
-	
+
+	// Seconds after a distance disengage before the NPC can be re-tracked by the mod
+	// (the NPC stays mounted during this time; it just isn't driven by the mod)
+	extern float DisengageCooldown;
+
+	// ============================================
+	// FLYING / UNREACHABLE TARGET SETTINGS
+	// ============================================
+
+	// A target this many units above the rider (or of a dragon race) is treated as
+	// flying/unreachable: the rider stays mounted, holds position and uses the bow.
+	extern float FlyingTargetHeight;
+
+	// Maximum 3D distance at which riders keep fighting a flying target with ranged attacks
+	extern float MaxRangedEngageDistance;
+
+	// Seconds a flying target must stay beyond MaxRangedEngageDistance before the rider disengages
+	extern float UnreachableDisengageDelay;
+
 	// ============================================
 	// MAGE SPELL CASTING SETTINGS
 	// ============================================
