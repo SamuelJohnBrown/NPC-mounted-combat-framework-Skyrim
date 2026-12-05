@@ -277,6 +277,70 @@ namespace MountedNPCCombatVR
 	static bool g_weaponStateInitialized = false;
 	
 	// ============================================
+	// SWITCH HISTORY (survives ClearWeaponStateData)
+	// ClearWeaponStateData is called on every target switch, disengage and
+	// re-engage. It used to wipe lastSwitchTime too, so WeaponSwitchCooldown
+	// never applied across those events - one cause of draw/sheathe flapping.
+	// This table remembers when each actor last STARTED a switch so
+	// MinWeaponHoldTime is enforced regardless of state clears.
+	// ============================================
+	
+	struct WeaponSwitchHistory
+	{
+		UInt32 actorFormID;
+		float switchStartTime;
+	};
+	
+	static const int WEAPON_SWITCH_HISTORY_SIZE = 16;
+	static WeaponSwitchHistory g_weaponSwitchHistory[WEAPON_SWITCH_HISTORY_SIZE] = {};
+	
+	// Forced switches (bow at melee range) may not wait the full hold time
+	static const float FORCED_SWITCH_MAX_HOLD = 1.0f;
+	
+	static void RecordWeaponSwitchStart(UInt32 actorFormID, float now)
+	{
+		int slot = -1;
+		int oldest = 0;
+		for (int i = 0; i < WEAPON_SWITCH_HISTORY_SIZE; i++)
+		{
+			if (g_weaponSwitchHistory[i].actorFormID == actorFormID)
+			{
+				slot = i;
+				break;
+			}
+			if (g_weaponSwitchHistory[i].switchStartTime < g_weaponSwitchHistory[oldest].switchStartTime)
+			{
+				oldest = i;
+			}
+		}
+		if (slot < 0) slot = oldest;
+		g_weaponSwitchHistory[slot].actorFormID = actorFormID;
+		g_weaponSwitchHistory[slot].switchStartTime = now;
+	}
+	
+	// Seconds since the actor last started a weapon switch (large if never)
+	static float GetTimeSinceLastWeaponSwitch(UInt32 actorFormID, float now)
+	{
+		for (int i = 0; i < WEAPON_SWITCH_HISTORY_SIZE; i++)
+		{
+			if (g_weaponSwitchHistory[i].actorFormID == actorFormID && actorFormID != 0)
+			{
+				return now - g_weaponSwitchHistory[i].switchStartTime;
+			}
+		}
+		return 99999.0f;
+	}
+	
+	static void ClearWeaponSwitchHistory()
+	{
+		for (int i = 0; i < WEAPON_SWITCH_HISTORY_SIZE; i++)
+		{
+			g_weaponSwitchHistory[i].actorFormID = 0;
+			g_weaponSwitchHistory[i].switchStartTime = 0.0f;
+		}
+	}
+	
+	// ============================================
 	// Internal Helpers
 	// ============================================
 	
@@ -291,17 +355,34 @@ namespace MountedNPCCombatVR
 			}
 		}
 		
-		// Create new
-		if (g_weaponStateCount < 10)
+		// Reuse a slot freed by ClearWeaponStateData. Previously cleared slots
+		// were never reused: after 10 create/clear cycles (e.g. repeated
+		// disengage/re-engage) no actor could get weapon state any more.
+		WeaponStateData* data = nullptr;
+		for (int i = 0; i < g_weaponStateCount; i++)
 		{
-			WeaponStateData* data = &g_weaponStateData[g_weaponStateCount];
+			if (!g_weaponStateData[i].isValid)
+			{
+				data = &g_weaponStateData[i];
+				break;
+			}
+		}
+		
+		// Otherwise append a new slot
+		if (!data && g_weaponStateCount < 10)
+		{
+			data = &g_weaponStateData[g_weaponStateCount];
+			g_weaponStateCount++;
+		}
+		
+		if (data)
+		{
 			data->actorFormID = actorFormID;
 			data->state = WeaponState::Idle;
 			data->pendingRequest = WeaponRequest::None;
 			data->stateStartTime = 0;
 			data->lastSwitchTime = -WeaponSwitchCooldown;  // Use config value
 			data->isValid = true;
-			g_weaponStateCount++;
 			return data;
 		}
 		
@@ -665,6 +746,7 @@ namespace MountedNPCCombatVR
 			g_weaponStateData[i].actorFormID = 0;
 		}
 		g_weaponStateCount = 0;
+		ClearWeaponSwitchHistory();
 		
 		// Reset GlaiveDanger availability check so it re-checks on next equip
 		g_glaiveDangerChecked = false;
@@ -744,6 +826,12 @@ namespace MountedNPCCombatVR
 			return true;
 		}
 		
+		// Minimum hold time - survives ClearWeaponStateData (target switch, re-engage)
+		if (GetTimeSinceLastWeaponSwitch(actor->formID, currentTime) < MinWeaponHoldTime)
+		{
+			return false;
+		}
+		
 		// Start weapon switch sequence
 		const char* actorName = CALL_MEMBER_FN(actor, GetReferenceName)();
 		const char* reqStr = "UNKNOWN";
@@ -754,6 +842,7 @@ namespace MountedNPCCombatVR
 		
 		_MESSAGE("WeaponState: Actor %08X '%s' requesting %s switch", actor->formID, actorName ? actorName : "Unknown", reqStr);
 		
+		RecordWeaponSwitchStart(actor->formID, currentTime);
 		data->pendingRequest = request;
 		data->state = WeaponState::Sheathing;
 		data->stateStartTime = currentTime;
@@ -808,10 +897,27 @@ namespace MountedNPCCombatVR
 		float switchDist = targetIsMounted ? WeaponSwitchDistanceMounted : WeaponSwitchDistance;
 		bool hasBow = HasBowInInventory(actor);
 		
+		// ============================================
+		// HYSTERESIS BAND
+		// Bow -> melee at <= switchDist (unchanged).
+		// Melee -> bow only at >= switchDist + WeaponSwitchHysteresis.
+		// A target moving around the switch distance no longer flips the
+		// rider between bow and melee every update.
+		// ============================================
+		bool wantMelee;
+		if (IsMeleeEquipped(actor) && !IsBowEquipped(actor))
+		{
+			wantMelee = (distanceToTarget < switchDist + WeaponSwitchHysteresis);
+		}
+		else
+		{
+			wantMelee = (distanceToTarget <= switchDist);
+		}
+		
 		WeaponRequest request;
 		bool forceMelee = false;  // Flag to bypass cooldown for critical melee switch
 		
-		if (distanceToTarget <= switchDist)
+		if (wantMelee)
 		{
 			// Within melee range
 			// ============================================
@@ -925,7 +1031,16 @@ namespace MountedNPCCombatVR
 			return true;
 		}
 		
-		// FORCE the switch - NO COOLDOWN CHECK
+		// FORCE the switch - bypasses WeaponSwitchCooldown, but still honours a
+		// short minimum hold so a target sitting on the boundary can't flip it
+		// every tick
+		float forceNow = GetGameTime();
+		float forcedHold = (MinWeaponHoldTime < FORCED_SWITCH_MAX_HOLD) ? MinWeaponHoldTime : FORCED_SWITCH_MAX_HOLD;
+		if (GetTimeSinceLastWeaponSwitch(actor->formID, forceNow) < forcedHold)
+		{
+			return false;
+		}
+		
 		const char* actorName = CALL_MEMBER_FN(actor, GetReferenceName)();
 		const char* reqStr = "UNKNOWN";
 		if (request == WeaponRequest::Melee) reqStr = "MELEE";
@@ -937,6 +1052,7 @@ namespace MountedNPCCombatVR
 			actor->formID, actorName ? actorName : "Unknown", reqStr);
 		
 		float currentTime = GetGameTime();
+		RecordWeaponSwitchStart(actor->formID, currentTime);
 		data->pendingRequest = request;
 		data->state = WeaponState::Sheathing;
 		data->stateStartTime = currentTime;

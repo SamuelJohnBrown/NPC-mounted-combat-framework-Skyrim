@@ -28,6 +28,8 @@ namespace MountedNPCCombatVR {
 	
 	float WeaponSwitchCooldown = 1.0f;  // Reduced to 1 second for responsive switching
 	float SheatheTransitionTime = 0.5f;  // Time to wait for sheathe animation
+	float WeaponSwitchHysteresis = 150.0f;  // Extra distance beyond switch distance before melee -> bow
+	float MinWeaponHoldTime = 3.0f;  // Minimum seconds a weapon is kept before switching again
 
 	// ============================================
 	// MOUNT ROTATION SETTINGS
@@ -167,6 +169,15 @@ namespace MountedNPCCombatVR {
 	float MaxCombatDistance = 3000.0f;   // Max distance before NPC disengages
 	float MaxCompanionCombatDistance = 2950.0f; // Max distance for companions (slightly less)
 	float ReEngageDistance = 1500.0f;  // Distance within which hostile NPCs re-engage after losing combat
+	float DisengageCooldown = 6.0f;  // Seconds after a distance disengage before the NPC can be re-tracked
+
+	// ============================================
+	// FLYING / UNREACHABLE TARGET SETTINGS
+	// ============================================
+
+	float FlyingTargetHeight = 300.0f;  // Target this far above the rider counts as flying/unreachable
+	float MaxRangedEngageDistance = 4000.0f;  // 3D distance limit for fighting flying targets with ranged
+	float UnreachableDisengageDelay = 5.0f;  // Seconds a flying target must stay out of range before disengaging
 
 	// ============================================
 	// MAGE SPELL CASTING SETTINGS
@@ -308,6 +319,16 @@ namespace MountedNPCCombatVR {
 				// Weapon Switch
 				else if (variableName == "WeaponSwitchCooldown") WeaponSwitchCooldown = std::stof(variableValueStr);
 				else if (variableName == "SheatheTransitionTime") SheatheTransitionTime = std::stof(variableValueStr);
+				else if (variableName == "WeaponSwitchHysteresis")
+				{
+					WeaponSwitchHysteresis = std::stof(variableValueStr);
+					if (WeaponSwitchHysteresis < 0.0f) WeaponSwitchHysteresis = 0.0f;
+				}
+				else if (variableName == "MinWeaponHoldTime")
+				{
+					MinWeaponHoldTime = std::stof(variableValueStr);
+					if (MinWeaponHoldTime < 0.0f) MinWeaponHoldTime = 0.0f;
+				}
 				// Mount Rotation
 				else if (variableName == "HorseRotationSpeed") 
 				{
@@ -382,6 +403,19 @@ namespace MountedNPCCombatVR {
 				else if (variableName == "MaxCombatDistance") MaxCombatDistance = std::stof(variableValueStr);
 				else if (variableName == "MaxCompanionCombatDistance") MaxCompanionCombatDistance = std::stof(variableValueStr);
 				else if (variableName == "ReEngageDistance") ReEngageDistance = std::stof(variableValueStr);
+				else if (variableName == "DisengageCooldown")
+				{
+					DisengageCooldown = std::stof(variableValueStr);
+					if (DisengageCooldown < 0.0f) DisengageCooldown = 0.0f;
+				}
+				// Flying / Unreachable Targets
+				else if (variableName == "FlyingTargetHeight") FlyingTargetHeight = std::stof(variableValueStr);
+				else if (variableName == "MaxRangedEngageDistance") MaxRangedEngageDistance = std::stof(variableValueStr);
+				else if (variableName == "UnreachableDisengageDelay")
+				{
+					UnreachableDisengageDelay = std::stof(variableValueStr);
+					if (UnreachableDisengageDelay < 0.0f) UnreachableDisengageDelay = 0.0f;
+				}
 				// Mage Spell Casting
 				else if (variableName == "SpellOriginForwardOffset") SpellOriginForwardOffset = std::stof(variableValueStr);
 				else if (variableName == "SpellOriginRightOffset") SpellOriginRightOffset = std::stof(variableValueStr);

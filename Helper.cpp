@@ -274,6 +274,54 @@ namespace MountedNPCCombatVR
 	// NPC Dismount Prevention - Hook Function
 	// ============================================
 	
+	// ============================================
+	// RE-ENTRANCY GUARD
+	// The mod's whole update runs inside this hook. Game calls made during the
+	// update (EvaluatePackage, StopCombat, DrawSheatheWeapon...) may call the
+	// dismount function again on the same thread. Without a guard that nests
+	// the full update and can re-lock non-recursive mutexes (freeze/abort).
+	// ============================================
+	static thread_local bool s_inDismountHook = false;
+
+	struct DismountHookScope
+	{
+		DismountHookScope() { s_inDismountHook = true; }
+		~DismountHookScope() { s_inDismountHook = false; }
+	};
+
+	// Minimal decision used on re-entry: no tracking, no locks, no mod updates.
+	// Keeps in-combat humanoid riders mounted, lets everything else through.
+	static int64_t ReentrantDismountDecision(Actor* actor)
+	{
+		if (!IsActorValid(actor)) return OriginalDismount(actor);
+		if (g_thePlayer && (*g_thePlayer) && actor == (*g_thePlayer)) return OriginalDismount(actor);
+		if (actor->IsDead(1)) return OriginalDismount(actor);
+		if (IsActorGrabbedByPlayer(actor->formID)) return OriginalDismount(actor);
+
+		NiPointer<Actor> mount;
+		bool isMounted = CALL_MEMBER_FN(actor, GetMount)(mount);
+		if (isMounted && mount && actor->IsInCombat() && IsHumanoidNPC(actor))
+		{
+			return 0;  // block
+		}
+		return OriginalDismount(actor);
+	}
+
+	// Rate-limited log for blocked dismounts of riders the mod is not driving
+	static void LogUntrackedBlock(Actor* actor, const char* reason)
+	{
+		static UInt32 lastFormID = 0;
+		static float lastTime = -100.0f;
+		float now = GetGameTime();
+		if (actor->formID == lastFormID && (now - lastTime) < 10.0f) return;
+		lastFormID = actor->formID;
+		lastTime = now;
+
+		const char* actorName = CALL_MEMBER_FN(actor, GetReferenceName)();
+		_MESSAGE("DismountHook: BLOCKING dismount of '%s' (%08X) - %s (staying mounted, not re-tracked)",
+			actorName ? actorName : "Unknown", actor->formID, reason);
+	}
+
 	int64_t __fastcall DismountHook(Actor* actor)
 	{
 		// ALWAYS pass through if mod not ready - no exceptions
@@ -281,7 +329,7 @@ namespace MountedNPCCombatVR
 		{
 			return OriginalDismount(actor);
 		}
-		
+
 		// Check activation delay
 		auto now = std::chrono::steady_clock::now();
 		if (now < g_activationTime)
@@ -289,7 +337,15 @@ namespace MountedNPCCombatVR
 			// Still waiting for activation delay
 			return OriginalDismount(actor);
 		}
-		
+
+		// Re-entered from a game call made inside our own update: decide without
+		// touching tracking state or running the update again
+		if (s_inDismountHook)
+		{
+			return ReentrantDismountDecision(actor);
+		}
+		DismountHookScope hookScope;
+
 		// Update mounted combat system
 		UpdateMountedCombat();
 		
@@ -419,38 +475,51 @@ namespace MountedNPCCombatVR
 			if (inCombat)
 			{
 				// ============================================
-				// CRITICAL: CHECK DISENGAGE COOLDOWN FIRST
-				// If NPC recently disengaged, do NOT re-engage them!
-				// This prevents the rapid engage/disengage CTD loop
+				// DISENGAGE COOLDOWN: don't re-track, but KEEP MOUNTED
+				// Previously this allowed the vanilla dismount, which is how a
+				// rider fighting a circling dragon ended up chasing it on foot.
+				// The cooldown only stops the mod from re-tracking the rider.
 				// ============================================
 				if (IsNPCOnDisengageCooldown(actor->formID))
 				{
-					// NPC is on disengage cooldown - allow dismount, don't re-engage
-					return OriginalDismount(actor);
+					LogUntrackedBlock(actor, "on disengage cooldown");
+					return 0;
 				}
-				
+
 				// ============================================
-				// CRITICAL: CHECK DISTANCE TO PLAYER
-				// If NPC is too far from player, don't engage them
-				// This prevents engaging NPCs that are beyond combat range
+				// DISTANCE TO PLAYER: don't start tracking far-away riders,
+				// but KEEP THEM MOUNTED (previously allowed the vanilla dismount,
+				// even for riders the mod was already driving)
 				// ============================================
-				if (g_thePlayer && (*g_thePlayer))
+				if (g_thePlayer && (*g_thePlayer) && !IsNPCTracked(actor->formID))
 				{
 					Actor* player = *g_thePlayer;
 					float dx = actor->pos.x - player->pos.x;
 					float dy = actor->pos.y - player->pos.y;
 					float distToPlayer = sqrt(dx * dx + dy * dy);
-					
+
 					// If beyond MaxCombatDistance, don't engage
 					if (distToPlayer > MaxCombatDistance)
 					{
-						const char* actorName = CALL_MEMBER_FN(actor, GetReferenceName)();
-						_MESSAGE("DismountHook: NPC '%s' too far (%.0f > %.0f) - skipping engagement",
-							actorName ? actorName : "Unknown", distToPlayer, MaxCombatDistance);
-						return OriginalDismount(actor);
+						LogUntrackedBlock(actor, "beyond MaxCombatDistance from player");
+						return 0;
 					}
 				}
-				
+
+				// ============================================
+				// RE-ENGAGE HYSTERESIS: after a recent distance disengage, only
+				// re-track once the rider's target is back well inside range.
+				// Stops the engage -> "too far" -> disengage -> re-engage loop
+				// (bow drawn and sheathed every cycle).
+				// ============================================
+				Actor* gameTarget = GetGameCombatTarget(actor);
+				if (!IsNPCTracked(actor->formID) && WasNPCRecentlyDisengaged(actor->formID) &&
+					gameTarget && !IsTargetWithinEngageRange(actor, gameTarget, true))
+				{
+					LogUntrackedBlock(actor, "target not yet back inside re-engage range");
+					return 0;
+				}
+
 				// Check if this is a companion (uses CompanionCombat tracking)
 				bool isTrackedCompanion = (GetCompanionData(actor->formID) != nullptr);
 				
@@ -516,9 +585,33 @@ namespace MountedNPCCombatVR
 						OnDismountBlocked(actor, mount);
 					}
 				}
-				
+
+				// ============================================
+				// NO RANGED OPTION vs FLYING/UNREACHABLE TARGET: ALLOW DISMOUNT
+				// Checked after OnDismountBlocked, which hands non-mage riders a
+				// default bow - so this only triggers for riders that truly have
+				// no bow, staff or spells. Release the horse FIRST so it does not
+				// keep following the target (or the rider) once they are on foot.
+				// Civilians are excluded - they flee mounted.
+				// ============================================
+				if (gameTarget && IsTargetFlyingOrUnreachable(actor, gameTarget) && !HasRangedOption(actor) &&
+					DetermineCombatClass(actor) != MountedCombatClass::CivilianFlee)
+				{
+					const char* actorName = CALL_MEMBER_FN(actor, GetReferenceName)();
+					_MESSAGE("DismountHook: '%s' (%08X) has NO ranged option vs flying/unreachable target %08X - releasing horse and allowing dismount",
+						actorName ? actorName : "Unknown", actor->formID, gameTarget->formID);
+
+					UInt32 mountFormID = mount->formID;
+
+					// RemoveNPCFromTracking also releases the horse (with package re-evaluation)
+					RemoveNPCFromTracking(actor->formID);
+					ReleaseHorse(mountFormID, false);
+
+					return OriginalDismount(actor);
+				}
+
 				// BLOCK DISMOUNT - NPC is in combat
-				// Disengage is handled by CombatStyles when player gets too far (MAX_COMBAT_DISTANCE)
+				// Disengage is handled by CombatStyles when the target gets too far
 				return 0;
 			}
 			else

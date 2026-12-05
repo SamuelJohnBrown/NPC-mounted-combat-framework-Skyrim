@@ -236,6 +236,31 @@ namespace MountedNPCCombatVR
 	// Clear all disengage cooldowns (called on system reset)
 	void ClearAllDisengageCooldowns();
 
+	// True if the NPC disengaged within the last 30 seconds (re-engage hysteresis)
+	bool WasNPCRecentlyDisengaged(UInt32 npcFormID);
+
+	// ============================================
+	// Flying / Unreachable Targets and Horse Release
+	// ============================================
+
+	// True if the target is a dragon race or is more than FlyingTargetHeight above the rider.
+	// Such targets are fought from horseback with ranged attacks; the horse holds position.
+	bool IsTargetFlyingOrUnreachable(Actor* rider, Actor* target);
+
+	// The game's current combat target for an actor (no tracking data, no locks), or nullptr
+	Actor* GetGameCombatTarget(Actor* actor);
+
+	// True if the actor has a bow, a staff or any spells
+	bool HasRangedOption(Actor* actor);
+
+	// True if the target is close enough to fight. reEngage = true applies the tighter
+	// re-engage limit (hysteresis) used after a recent disengage.
+	bool IsTargetWithinEngageRange(Actor* rider, Actor* target, bool reEngage);
+
+	// Clear follow offset, combat target and aggression from a horse so it does not
+	// chase anything after its rider is gone. evaluatePackages re-evaluates its AI.
+	void ReleaseHorse(UInt32 mountFormID, bool evaluatePackages);
+
 	// ============================================
 	// Horse Animation & Combat Time Functions
 	// (Previously in SingleMountedCombat)

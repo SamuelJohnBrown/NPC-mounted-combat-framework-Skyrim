@@ -372,6 +372,112 @@ namespace MountedNPCCombatVR
 	static bool IsObstructionCausedByNPC(Actor* horse, Actor* target);
 
 	// ============================================
+	// FLYING / UNREACHABLE TARGET HANDLING
+	// ============================================
+	// Against a dragon (or anything well above the rider) the horse must NOT
+	// path toward the target - KeepOffsetFromActor toward an airborne actor
+	// sends the horse chasing across the map and is a crash suspect in the
+	// movement/path code. Instead: horse holds position and turns to face the
+	// target, rider uses the bow.
+	// ============================================
+	
+	struct FlyingModeEntry
+	{
+		UInt32 riderFormID;
+		float lastSeenTime;
+	};
+	
+	static FlyingModeEntry g_flyingModeRiders[10] = {};
+	
+	// Returns true if the rider has just ENTERED flying-target mode
+	// (not seen in flying mode during the last 2 seconds)
+	static bool MarkRiderInFlyingMode(UInt32 riderFormID, float now)
+	{
+		int slot = -1;
+		int oldest = 0;
+		for (int i = 0; i < 10; i++)
+		{
+			if (g_flyingModeRiders[i].riderFormID == riderFormID)
+			{
+				slot = i;
+				break;
+			}
+			if (g_flyingModeRiders[i].lastSeenTime < g_flyingModeRiders[oldest].lastSeenTime)
+			{
+				oldest = i;
+			}
+		}
+		
+		bool entered = (slot < 0) || ((now - g_flyingModeRiders[slot].lastSeenTime) > 2.0f);
+		if (slot < 0) slot = oldest;
+		
+		g_flyingModeRiders[slot].riderFormID = riderFormID;
+		g_flyingModeRiders[slot].lastSeenTime = now;
+		return entered;
+	}
+	
+	static int HandleFlyingTarget(Actor* rider, Actor* horse, Actor* target)
+	{
+		float now = GetCurrentGameTime();
+		bool justEntered = MarkRiderInFlyingMode(rider->formID, now);
+		
+		// HORSE: no follow offset, no combat target, no aggression - hold position
+		Actor_ClearKeepOffsetFromActor(horse);
+		horse->currentCombatTarget = 0;
+		horse->flags2 &= ~Actor::kFlag_kAttackOnSight;
+		StopHorseSprint(horse);
+		
+		if (justEntered)
+		{
+			// Re-evaluate once so any injected follow/travel package is dropped
+			Actor_EvaluatePackage(horse, false, false);
+			
+			const char* riderName = CALL_MEMBER_FN(rider, GetReferenceName)();
+			_MESSAGE("DynamicPackages: '%s' (%08X) target %08X is FLYING/UNREACHABLE - holding position, using bow",
+				riderName ? riderName : "Unknown", rider->formID, target->formID);
+		}
+		
+		// Turn the horse to face the target (same smoothing as rapid fire)
+		float dx = target->pos.x - horse->pos.x;
+		float dy = target->pos.y - horse->pos.y;
+		float angleToTarget = atan2(dx, dy);
+		float currentAngle = horse->rot.z;
+		float angleDiff = angleToTarget - currentAngle;
+		while (angleDiff > 3.14159f) angleDiff -= 6.28318f;
+		while (angleDiff < -3.14159f) angleDiff += 6.28318f;
+		if (fabs(angleDiff) > 0.03f)
+		{
+			float newAngle = currentAngle + (angleDiff * HorseRotationSpeed);
+			while (newAngle > 3.14159f) newAngle -= 6.28318f;
+			while (newAngle < -3.14159f) newAngle += 6.28318f;
+			horse->rot.z = newAngle;
+		}
+		
+		// RIDER: bow only - no distance-based melee switching against a flying target
+		if (HasBowInInventory(rider))
+		{
+			if (!IsBowEquipped(rider))
+			{
+				// Respects WeaponSwitchCooldown / MinWeaponHoldTime
+				RequestWeaponSwitch(rider, WeaponRequest::Bow);
+			}
+			else if (!IsWeaponDrawn(rider))
+			{
+				RequestWeaponDraw(rider);
+			}
+			
+			float distance3D = GetDistanceBetween(rider, target);
+			if (RangedAttacksEnabled && IsBowEquipped(rider) && IsWeaponDrawn(rider) &&
+				distance3D <= MaxRangedEngageDistance)
+			{
+				UpdateBowAttack(rider, true, target);
+			}
+		}
+		
+		return 3;  // ranged combat
+	}
+
+	// ============================================
 	// INJECT FOLLOW PACKAGE
 	// ============================================
 
@@ -467,6 +573,20 @@ namespace MountedNPCCombatVR
 				}
 				
 				// ============================================
+				// FLYING / UNREACHABLE TARGET (dragons)
+				// Stay mounted, hold position, use the bow. Never path the
+				// horse toward an airborne target. Mages keep their own
+				// spell logic below (but see the ForceHorseCombatWithTarget guard).
+				// ============================================
+				bool targetFlying = IsTargetFlyingOrUnreachable(actor, target);
+				if (targetFlying && combatClass != MountedCombatClass::MageCaster)
+				{
+					int attackState = HandleFlyingTarget(actor, mount.get(), target);
+					if (outAttackState) *outAttackState = attackState;
+					return true;
+				}
+				
+				// ============================================
 				// MAGE CLASS - SPECIAL HANDLING
 				// Mages use different follow packages based on combat mode:
 				// - SPELL MODE: Maintain MageRoleIdealDistance, stand ground if closer
@@ -494,7 +614,7 @@ namespace MountedNPCCombatVR
 						// SPELL MODE: Maintain distance
 						// Only call ForceHorseCombatWithTarget if mage is TOO FAR
 						// When within range, InjectTravelPackageToHorse handles everything
-						if (distToTarget > MageRoleIdealDistance)
+						if (distToTarget > MageRoleIdealDistance && !targetFlying)
 						{
 							ForceHorseCombatWithTarget(mount.get(), target);
 						}
@@ -506,7 +626,11 @@ namespace MountedNPCCombatVR
 					else
 					{
 						// MELEE MODE: Close in on target like a normal melee fighter
-						ForceHorseCombatWithTarget(mount.get(), target);
+						// (never toward a flying target)
+						if (!targetFlying)
+						{
+							ForceHorseCombatWithTarget(mount.get(), target);
+						}
 					}
 					
 					// Process travel package - mage stance handled there
@@ -966,6 +1090,12 @@ namespace MountedNPCCombatVR
 			return false;
 		}
 		
+		// Never path a companion's horse toward a flying / unreachable target
+		if (IsTargetFlyingOrUnreachable(horse, target))
+		{
+			return false;
+		}
+		
 		// Verify horse has required components for movement
 		if (!horse->processManager || !horse->processManager->middleProcess)
 		{
@@ -1166,6 +1296,15 @@ namespace MountedNPCCombatVR
 		float dx = target->pos.x - horse->pos.x;
 		float dy = target->pos.y - horse->pos.y;
 		float distanceToTarget = sqrt(dx * dx + dy * dy);
+		
+		// ============================================
+		// NEVER PATH TOWARD A FLYING / UNREACHABLE TARGET
+		// Central guard for every caller (riders, companions, mages)
+		// ============================================
+		if (IsTargetFlyingOrUnreachable(horse, target))
+		{
+			return false;
+		}
 		
 		const float MAX_FOLLOW_DISTANCE = 4100.0f;  // Don't attempt pathfinding beyond this
 		if (distanceToTarget > MAX_FOLLOW_DISTANCE)

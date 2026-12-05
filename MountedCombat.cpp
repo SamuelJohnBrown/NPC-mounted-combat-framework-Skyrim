@@ -86,8 +86,21 @@ namespace MountedNPCCombatVR
 	// Prevents NPCs from immediately re-engaging after distance disengage
 	// ============================================
 	
-	const float DISENGAGE_COOLDOWN = 6.0f; // 6 seconds before NPC can re-engage (was 3.5s)
+	// Cooldown length is DisengageCooldown from config (default 6 seconds)
 	const int MAX_DISENGAGED_NPCS = 10;
+
+	// Longer-lived record of recent disengages, used for re-engage hysteresis.
+	// An NPC that disengaged within this window must be back inside the
+	// re-engage range of its target before the mod tracks it again.
+	const float RECENT_DISENGAGE_WINDOW = 30.0f;
+
+	struct RecentDisengageEntry
+	{
+		UInt32 npcFormID;
+		float disengageTime;
+	};
+
+	static RecentDisengageEntry g_recentDisengages[MAX_DISENGAGED_NPCS] = {};
 	
 	struct DisengagedNPCEntry
 	{
@@ -119,7 +132,7 @@ namespace MountedNPCCombatVR
 			if (g_disengagedNPCs[i].isValid && g_disengagedNPCs[i].npcFormID == npcFormID)
 			{
 				float elapsed = currentTime - g_disengagedNPCs[i].disengageTime;
-				if (elapsed < DISENGAGE_COOLDOWN)
+				if (elapsed < DisengageCooldown)
 				{
 					return true;  // Still on cooldown
 				}
@@ -139,7 +152,32 @@ namespace MountedNPCCombatVR
 	void AddNPCToDisengageCooldown(UInt32 npcFormID)
 	{
 		std::lock_guard<std::mutex> lock(g_disengagedNPCsMutex);
-		
+
+		// Record in the longer-lived recent-disengage list (re-engage hysteresis)
+		{
+			float now = GetCurrentGameTime();
+			int slot = -1;
+			int oldest = 0;
+			for (int i = 0; i < MAX_DISENGAGED_NPCS; i++)
+			{
+				if (g_recentDisengages[i].npcFormID == npcFormID)
+				{
+					slot = i;
+					break;
+				}
+				if (g_recentDisengages[i].disengageTime < g_recentDisengages[oldest].disengageTime)
+				{
+					oldest = i;
+				}
+			}
+			if (slot < 0)
+			{
+				slot = oldest;
+			}
+			g_recentDisengages[slot].npcFormID = npcFormID;
+			g_recentDisengages[slot].disengageTime = now;
+		}
+
 		// Check if already in list
 		for (int i = 0; i < MAX_DISENGAGED_NPCS; i++)
 		{
@@ -159,7 +197,7 @@ namespace MountedNPCCombatVR
 				g_disengagedNPCs[i].npcFormID = npcFormID;
 				g_disengagedNPCs[i].disengageTime = GetCurrentGameTime();
 				g_disengagedNPCs[i].isValid = true;
-				_MESSAGE("MountedCombat: Added NPC %08X to disengage cooldown (%.0f seconds)", npcFormID, DISENGAGE_COOLDOWN);
+				_MESSAGE("MountedCombat: Added NPC %08X to disengage cooldown (%.0f seconds)", npcFormID, DisengageCooldown);
 				return;
 			}
 		}
@@ -183,10 +221,137 @@ namespace MountedNPCCombatVR
 	// Clear all disengage cooldowns
 	void ClearAllDisengageCooldowns()
 	{
+		std::lock_guard<std::mutex> lock(g_disengagedNPCsMutex);
 		for (int i = 0; i < MAX_DISENGAGED_NPCS; i++)
 		{
 			g_disengagedNPCs[i].Reset();
+			g_recentDisengages[i].npcFormID = 0;
+			g_recentDisengages[i].disengageTime = 0.0f;
 		}
+	}
+
+	bool WasNPCRecentlyDisengaged(UInt32 npcFormID)
+	{
+		std::lock_guard<std::mutex> lock(g_disengagedNPCsMutex);
+
+		float now = GetCurrentGameTime();
+		for (int i = 0; i < MAX_DISENGAGED_NPCS; i++)
+		{
+			if (g_recentDisengages[i].npcFormID == npcFormID && npcFormID != 0)
+			{
+				return (now - g_recentDisengages[i].disengageTime) < RECENT_DISENGAGE_WINDOW;
+			}
+		}
+		return false;
+	}
+
+	// ============================================
+	// FLYING / UNREACHABLE TARGETS AND HORSE RELEASE
+	// ============================================
+
+	bool IsTargetFlyingOrUnreachable(Actor* rider, Actor* target)
+	{
+		if (!rider || !target) return false;
+
+		// Height heuristic: target well above the rider cannot be reached by a horse
+		float dz = target->pos.z - rider->pos.z;
+		if (dz > FlyingTargetHeight) return true;
+
+		// Race heuristic: dragons take off and circle constantly - treat them as
+		// flying even while landed so the rider does not flip between modes
+		TESRace* race = target->race;
+		if (race)
+		{
+			const char* raceName = race->fullName.name.data;
+			if (raceName)
+			{
+				std::string raceStr = raceName;
+				std::transform(raceStr.begin(), raceStr.end(), raceStr.begin(), ::tolower);
+				if (raceStr.find("dragon") != std::string::npos)
+				{
+					return true;
+				}
+			}
+		}
+
+		return false;
+	}
+
+	Actor* GetGameCombatTarget(Actor* actor)
+	{
+		if (!actor) return nullptr;
+
+		UInt32 combatTargetHandle = actor->currentCombatTarget;
+		if (combatTargetHandle == 0) return nullptr;
+
+		NiPointer<TESObjectREFR> targetRef;
+		LookupREFRByHandle(combatTargetHandle, targetRef);
+		if (!targetRef || targetRef->formType != kFormType_Character) return nullptr;
+
+		Actor* target = static_cast<Actor*>(targetRef.get());
+		if (target->IsDead(1)) return nullptr;
+		return target;
+	}
+
+	bool HasRangedOption(Actor* actor)
+	{
+		if (!actor) return false;
+		if (HasBowInInventory(actor)) return true;
+		if (HasStaffInInventory(actor)) return true;
+		if (HasSpellsAvailable(actor)) return true;
+		return false;
+	}
+
+	bool IsTargetWithinEngageRange(Actor* rider, Actor* target, bool reEngage)
+	{
+		if (!rider || !target) return false;
+
+		if (IsTargetFlyingOrUnreachable(rider, target))
+		{
+			// Flying targets are fought at range - use 3D distance
+			float limit = MaxRangedEngageDistance;
+			if (reEngage) limit *= 0.85f;  // hysteresis band below the disengage limit
+			return GetDistanceBetween(rider, target) <= limit;
+		}
+
+		float dx = target->pos.x - rider->pos.x;
+		float dy = target->pos.y - rider->pos.y;
+		float dist2D = sqrt(dx * dx + dy * dy);
+
+		float limit = IsCompanion(rider) ? MaxCompanionCombatDistance : MaxCombatDistance;
+		if (reEngage)
+		{
+			// Re-engage only well inside the disengage limit
+			float reEngageLimit = (ReEngageDistance < limit) ? ReEngageDistance : limit * 0.85f;
+			limit = reEngageLimit;
+		}
+		return dist2D <= limit;
+	}
+
+	void ReleaseHorse(UInt32 mountFormID, bool evaluatePackages)
+	{
+		if (mountFormID == 0) return;
+
+		// Data-only cleanup first (charge, rapid fire, stand ground, turn data...)
+		ClearAllMovesetData(mountFormID);
+
+		TESForm* form = LookupFormByID(mountFormID);
+		if (!form || form->formType != kFormType_Character) return;
+
+		Actor* mount = static_cast<Actor*>(form);
+		if (!mount->loadedState || !mount->processManager) return;
+
+		// Drop anything that makes the horse chase: follow offset, combat target, aggression
+		Actor_ClearKeepOffsetFromActor(mount);
+		mount->currentCombatTarget = 0;
+		mount->flags2 &= ~Actor::kFlag_kAttackOnSight;
+
+		if (evaluatePackages && !mount->IsDead(1))
+		{
+			Actor_EvaluatePackage(mount, false, false);
+		}
+
+		_MESSAGE("MountedCombat: Released horse %08X (follow offset, combat target and aggression cleared)", mountFormID);
 	}
 
 	// ============================================
@@ -746,7 +911,15 @@ namespace MountedNPCCombatVR
 			// Too close = player just ran back and we need to wait for things to stabilize
 			if (distance > ReEngageDistance) continue;
 			if (distance < RE_ENGAGE_MIN_DISTANCE) continue;
-			
+
+			// Re-engage hysteresis: after a recent disengage, the NPC's own target
+			// must be back well inside the disengage limit
+			if (WasNPCRecentlyDisengaged(actor->formID))
+			{
+				Actor* gameTarget = GetGameCombatTarget(actor);
+				if (gameTarget && !IsTargetWithinEngageRange(actor, gameTarget, true)) continue;
+			}
+
 			const char* actorName = CALL_MEMBER_FN(actor, GetReferenceName)();
 			_MESSAGE("MountedCombat: *** RE-ENGAGING untracked mounted NPC '%s' (%08X) at %.0f units ***",
 				actorName ? actorName : "Unknown", actor->formID, distance);
@@ -862,11 +1035,17 @@ namespace MountedNPCCombatVR
 			if (!stillMounted || !mountPtr)
 			{
 				// NPC dismounted - notify scanner before clearing tracking
-				OnNPCDismounted(data->actorFormID, data->mountFormID);
-				
+				UInt32 dismountedFromHorse = data->mountFormID;
+				OnNPCDismounted(data->actorFormID, dismountedFromHorse);
+
 				RemoveMountedProtection(actor);
 				ClearNPCFollowTarget(actor);
 				data->Reset();
+
+				// ClearNPCFollowTarget can no longer reach the horse (GetMount fails once
+				// the rider is off), so release it by FormID - otherwise it keeps its
+				// follow offset / combat target and chases the rider's target
+				ReleaseHorse(dismountedFromHorse, true);
 				continue;
 			}
 			
@@ -1036,79 +1215,69 @@ namespace MountedNPCCombatVR
 	
 	void RemoveNPCFromTracking(UInt32 formID)
 	{
-		std::lock_guard<std::mutex> lock(g_trackedNPCsMutex);
-		
-		for (int i = 0; i < MAX_TRACKED_NPCS_ARRAY; i++)
+		// ============================================
+		// Find and reset the entry UNDER the lock, then make all game calls
+		// AFTER releasing it. Game calls (EvaluatePackage etc.) can re-enter
+		// the dismount hook, which locks g_trackedNPCsMutex again - with a
+		// non-recursive std::mutex that is a same-thread deadlock.
+		// ============================================
+		bool found = false;
+		UInt32 mountFormID = 0;
 		{
-			if (g_trackedNPCs[i].isValid && g_trackedNPCs[i].actorFormID == formID)
+			std::lock_guard<std::mutex> lock(g_trackedNPCsMutex);
+
+			for (int i = 0; i < MAX_TRACKED_NPCS_ARRAY; i++)
 			{
-				// Get the mount FormID BEFORE resetting (we need it to clear the horse)
-				UInt32 mountFormID = g_trackedNPCs[i].mountFormID;
-				
-				// Remove mounted protection and clear rider's follow target
-				TESForm* form = LookupFormByID(formID);
-				if (form)
+				if (g_trackedNPCs[i].isValid && g_trackedNPCs[i].actorFormID == formID)
 				{
-					Actor* actor = DYNAMIC_CAST(form, TESForm, Actor);
-					if (actor)
-					{
-						RemoveMountedProtection(actor);
-						
-						// Clear follow mode on the rider (also clears mage spell state)
-						ClearNPCFollowTarget(actor);
-					}
+					// Get the mount FormID BEFORE resetting (we need it to clear the horse)
+					mountFormID = g_trackedNPCs[i].mountFormID;
+					g_trackedNPCs[i].Reset();
+					found = true;
+					break;
 				}
-				
-				// ============================================
-				// CLEAR COMBAT STATES FOR THIS NPC
-				// Belt-and-suspenders: also clear directly in case
-				// ClearNPCFollowTarget didn't find the actor in its list
-				// ============================================
-				ResetBowAttackState(formID);
-				ResetRapidFireBowAttack(formID);
-				// ResetMageSpellState(formID);  // Disabled - magic system not implemented yet
-				ClearWeaponStateData(formID);
-				
-				// ============================================
-				// CRITICAL: Clear the HORSE's movement packages too!
-				// The horse may have KeepOffsetFromActor set which
-				// makes it follow the player even after rider dismounts.
-				// ============================================
-				if (mountFormID != 0)
-				{
-					TESForm* mountForm = LookupFormByID(mountFormID);
-					if (mountForm)
-					{
-						Actor* mount = DYNAMIC_CAST(mountForm, TESForm, Actor);
-						if (mount)
-						{
-							const char* mountName = CALL_MEMBER_FN(mount, GetReferenceName)();
-							_MESSAGE("MountedCombat: Clearing movement packages from horse '%s' (%08X)",
-								mountName ? mountName : "Horse", mountFormID);
-							
-							// Clear KeepOffsetFromActor on the horse
-							Actor_ClearKeepOffsetFromActor(mount);
-							
-							// Clear special movesets (charge, stand ground, rapid fire, etc.)
-							ClearAllMovesetData(mountFormID);
-							
-							// Re-evaluate the horse's AI packages so it returns to normal behavior
-							Actor_EvaluatePackage(mount, false, false);
-						}
-					}
-					else
-					{
-						// Horse form not found but still clear moveset data by ID
-						ClearAllMovesetData(mountFormID);
-					}
-				}
-				
-				g_trackedNPCs[i].Reset();
-				
-				_MESSAGE("MountedCombat: Removed NPC %08X from tracking (mount %08X also cleared)", formID, mountFormID);
-				return;
 			}
 		}
+
+		if (!found)
+		{
+			return;
+		}
+
+		// Remove mounted protection and clear rider's follow target
+		TESForm* form = LookupFormByID(formID);
+		if (form)
+		{
+			Actor* actor = DYNAMIC_CAST(form, TESForm, Actor);
+			if (actor)
+			{
+				RemoveMountedProtection(actor);
+				
+				// Clear follow mode on the rider (also clears mage spell state)
+				ClearNPCFollowTarget(actor);
+			}
+		}
+		
+		// ============================================
+		// CLEAR COMBAT STATES FOR THIS NPC
+		// Belt-and-suspenders: also clear directly in case
+		// ClearNPCFollowTarget didn't find the actor in its list
+		// ============================================
+		ResetBowAttackState(formID);
+		ResetRapidFireBowAttack(formID);
+		// ResetMageSpellState(formID);  // Disabled - magic system not implemented yet
+		ClearWeaponStateData(formID);
+		
+		// ============================================
+		// CRITICAL: Clear the HORSE's movement packages too!
+		// The horse may have KeepOffsetFromActor set which
+		// makes it follow the player even after rider dismounts.
+		// ============================================
+		// Clears KeepOffsetFromActor, combat target, aggression and moveset
+		// data, then re-evaluates the horse's AI packages
+		ReleaseHorse(mountFormID, true);
+
+		_MESSAGE("MountedCombat: Removed NPC %08X from tracking (mount %08X also cleared)", formID, mountFormID);
 	}
 	
 	bool IsNPCTracked(UInt32 formID)

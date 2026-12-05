@@ -104,6 +104,8 @@ namespace MountedNPCCombatVR
 		bool isValid;
 		bool inMeleeRange;          // True when horse is close enough for melee
 		bool inAttackPosition;      // True when horse has turned sideways (90 deg)
+		UInt32 mountFormID;         // Horse at setup time - used to release it after a dismount
+		float outOfRangeSince;      // When a flying target first went out of ranged range (0 = in range)
 	};
 	
 	static FollowingNPCData g_followingNPCs[5];
@@ -654,6 +656,19 @@ namespace MountedNPCCombatVR
 		return FindFollowingNPCSlot(actor->formID) >= 0;
 	}
 	
+	// Separate function: SetNPCFollowTarget uses __try, so it must not hold
+	// objects with destructors (NiPointer) itself (MSVC C2712)
+	static UInt32 GetMountFormIDOf(Actor* actor)
+	{
+		if (!actor) return 0;
+		NiPointer<Actor> mount;
+		if (CALL_MEMBER_FN(actor, GetMount)(mount) && mount)
+		{
+			return mount->formID;
+		}
+		return 0;
+	}
+	
 	void SetNPCFollowTarget(Actor* actor, Actor* target)
 	{
 		if (!actor) return;
@@ -779,6 +794,8 @@ namespace MountedNPCCombatVR
 			g_followingNPCs[g_followingNPCCount].isValid = true;
 			g_followingNPCs[g_followingNPCCount].inMeleeRange = false;
 			g_followingNPCs[g_followingNPCCount].inAttackPosition = false;
+			g_followingNPCs[g_followingNPCCount].outOfRangeSince = 0.0f;
+			g_followingNPCs[g_followingNPCCount].mountFormID = GetMountFormIDOf(actor);
 			g_followingNPCCount++;
 		}
 	}
@@ -900,6 +917,10 @@ namespace MountedNPCCombatVR
 			{
 				g_followingNPCs[i].isValid = false;
 				ClearRangedRoleForRider(actorFormID);  // Clear ranged role on dismount
+				
+				// Rider is off the horse - ClearNPCFollowTarget can't reach the horse
+				// any more, so release it by FormID so it doesn't keep chasing
+				ReleaseHorse(g_followingNPCs[i].mountFormID, true);
 				continue;
 			}
 			
@@ -1166,11 +1187,54 @@ namespace MountedNPCCombatVR
 			// Use extended distance for companions fighting mounted enemies
 			float maxDistance = isCompanion ? MaxCompanionCombatDistance : MaxCombatDistance;
 			
-			if (distanceToTarget > maxDistance)
+			// ============================================
+			// FLYING / UNREACHABLE TARGETS (dragons)
+			// They circle far beyond MaxCombatDistance in 2D but are still in bow
+			// range. Use 3D distance against MaxRangedEngageDistance and only
+			// disengage once the target stays out of range for
+			// UnreachableDisengageDelay seconds.
+			// ============================================
+			bool targetFlying = IsTargetFlyingOrUnreachable(actor, target);
+			bool shouldDisengage = false;
+			
+			if (targetFlying)
+			{
+				float distance3D = GetDistanceBetween(actor, target);
+				if (distance3D > MaxRangedEngageDistance)
+				{
+					if (g_followingNPCs[i].outOfRangeSince <= 0.0f)
+					{
+						g_followingNPCs[i].outOfRangeSince = currentTime;
+					}
+					else if ((currentTime - g_followingNPCs[i].outOfRangeSince) >= UnreachableDisengageDelay)
+					{
+						shouldDisengage = true;
+						const char* actorName = CALL_MEMBER_FN(actor, GetReferenceName)();
+						_MESSAGE("CombatStyles: Flying target out of ranged range (%.0f > %.0f for %.1fs) - NPC '%s' disengaging",
+							distance3D, MaxRangedEngageDistance, currentTime - g_followingNPCs[i].outOfRangeSince,
+							actorName ? actorName : "Unknown");
+					}
+				}
+				else
+				{
+					g_followingNPCs[i].outOfRangeSince = 0.0f;
+				}
+			}
+			else
+			{
+				g_followingNPCs[i].outOfRangeSince = 0.0f;
+				if (distanceToTarget > maxDistance)
+				{
+					shouldDisengage = true;
+					const char* actorName = CALL_MEMBER_FN(actor, GetReferenceName)();
+					_MESSAGE("CombatStyles: Target too far (%.0f > %.0f) - NPC '%s' disengaging",
+						distanceToTarget, maxDistance, actorName ? actorName : "Unknown");
+				}
+			}
+			
+			if (shouldDisengage)
 			{
 				const char* actorName = CALL_MEMBER_FN(actor, GetReferenceName)();
-				_MESSAGE("CombatStyles: Target too far (%.0f > %.0f) - NPC '%s' disengaging",
-					distanceToTarget, maxDistance, actorName ? actorName : "Unknown");
 				
 				// ============================================
 				// CRITICAL: ADD TO DISENGAGE COOLDOWN FIRST
@@ -1230,7 +1294,11 @@ namespace MountedNPCCombatVR
 					mount->flags2 &= ~Actor::kFlag_kAttackOnSight;
 				}
 				
-				if (actorValid)
+				// Sheathe only when disengaging from the PLAYER. Against NPC/creature
+				// targets the game puts the rider straight back into combat and
+				// redraws - sheathing here was half of the draw/sheathe flapping.
+				bool targetIsPlayer = (g_thePlayer && (*g_thePlayer) && target == (*g_thePlayer));
+				if (actorValid && targetIsPlayer)
 				{
 					// Sheathe weapon to signal end of combat
 					if (IsWeaponDrawn(actor))
@@ -1280,8 +1348,9 @@ namespace MountedNPCCombatVR
 			// Use centralized weapon state machine
 			// ============================================
 			
-			// Skip if weapon is transitioning (sheathing/equipping/drawing)
-			if (!IsWeaponTransitioning(actor))
+			// Skip if weapon is transitioning (sheathing/equipping/drawing).
+			// Flying targets: InjectFollowPackage already manages the bow.
+			if (!IsWeaponTransitioning(actor) && !targetFlying)
 			{
 				// If no melee or bow equipped at all, request weapon based on distance
 				if (!IsMeleeEquipped(actor) && !IsBowEquipped(actor))
