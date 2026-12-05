@@ -100,15 +100,16 @@ namespace MountedNPCCombatVR
 		float stateStartTime;
 		float lastUpdateTime;
 		float combatStartTime;
+		float outOfCombatSince;  // When IsInCombat() first went false (0 = in combat)
 		bool weaponDrawn;
 		bool isValid;
-		
-		MountedNPCData() : 
+
+		MountedNPCData() :
 			actorFormID(0), mountFormID(0), targetFormID(0),
 			state(MountedCombatState::None), behavior(MountedBehaviorType::Unknown),
 			combatClass(MountedCombatClass::None), weaponInfo(),
 			stateStartTime(0.0f), lastUpdateTime(0.0f), combatStartTime(0.0f),
-			weaponDrawn(false), isValid(false) 
+			outOfCombatSince(0.0f), weaponDrawn(false), isValid(false)
 		{}
 		
 		void Reset()
@@ -119,6 +120,7 @@ namespace MountedNPCCombatVR
 			combatClass = MountedCombatClass::None;
 			weaponInfo = MountedWeaponInfo();
 			stateStartTime = 0.0f; lastUpdateTime = 0.0f; combatStartTime = 0.0f;
+			outOfCombatSince = 0.0f;
 			weaponDrawn = false; isValid = false;
 		}
 	};

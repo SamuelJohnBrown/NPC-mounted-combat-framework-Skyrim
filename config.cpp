@@ -30,6 +30,7 @@ namespace MountedNPCCombatVR {
 	float SheatheTransitionTime = 0.5f;  // Time to wait for sheathe animation
 	float WeaponSwitchHysteresis = 150.0f;  // Extra distance beyond switch distance before melee -> bow
 	float MinWeaponHoldTime = 3.0f;  // Minimum seconds a weapon is kept before switching again
+	float CombatExitGracePeriod = 3.0f;  // Seconds out of combat before weapon management/tracking is released
 
 	// ============================================
 	// MOUNT ROTATION SETTINGS
@@ -328,6 +329,11 @@ namespace MountedNPCCombatVR {
 				{
 					MinWeaponHoldTime = std::stof(variableValueStr);
 					if (MinWeaponHoldTime < 0.0f) MinWeaponHoldTime = 0.0f;
+				}
+				else if (variableName == "CombatExitGracePeriod")
+				{
+					CombatExitGracePeriod = std::stof(variableValueStr);
+					if (CombatExitGracePeriod < 0.0f) CombatExitGracePeriod = 0.0f;
 				}
 				// Mount Rotation
 				else if (variableName == "HorseRotationSpeed") 

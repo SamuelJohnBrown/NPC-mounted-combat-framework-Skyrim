@@ -106,6 +106,7 @@ namespace MountedNPCCombatVR
 		bool inAttackPosition;      // True when horse has turned sideways (90 deg)
 		UInt32 mountFormID;         // Horse at setup time - used to release it after a dismount
 		float outOfRangeSince;      // When a flying target first went out of ranged range (0 = in range)
+		float outOfCombatSince;     // When IsInCombat() first went false (0 = in combat)
 	};
 	
 	static FollowingNPCData g_followingNPCs[5];
@@ -795,6 +796,7 @@ namespace MountedNPCCombatVR
 			g_followingNPCs[g_followingNPCCount].inMeleeRange = false;
 			g_followingNPCs[g_followingNPCCount].inAttackPosition = false;
 			g_followingNPCs[g_followingNPCCount].outOfRangeSince = 0.0f;
+			g_followingNPCs[g_followingNPCCount].outOfCombatSince = 0.0f;
 			g_followingNPCs[g_followingNPCCount].mountFormID = GetMountFormIDOf(actor);
 			g_followingNPCCount++;
 		}
@@ -868,6 +870,20 @@ namespace MountedNPCCombatVR
 	// Stops following if target gets too far away or rider exits combat
 	// ============================================
 	
+	// Remove a follow slot by shifting the rest down (data only, no game calls).
+	// Previously these paths only set isValid = false without decrementing the
+	// count, leaking a slot each time; after 5 leaks no new follow could start.
+	// Safe inside UpdateFollowBehavior's loop, which iterates downward.
+	static void RemoveFollowingSlot(int slot)
+	{
+		if (slot < 0 || slot >= g_followingNPCCount) return;
+		for (int i = slot; i < g_followingNPCCount - 1; i++)
+			g_followingNPCs[i] = g_followingNPCs[i + 1];
+		g_followingNPCCount--;
+		g_followingNPCs[g_followingNPCCount].isValid = false;
+		g_followingNPCs[g_followingNPCCount].actorFormID = 0;
+	}
+
 	void UpdateFollowBehavior()
 	{
 		float currentTime = GetCurrentGameTime();
@@ -887,63 +903,77 @@ namespace MountedNPCCombatVR
 			TESForm* form = LookupFormByID(actorFormID);
 			if (!form || form->formType != kFormType_Character)
 			{
-				g_followingNPCs[i].isValid = false;
 				ClearRangedRoleForRider(actorFormID);  // Clear ranged role on removal
+				ClearWeaponStateData(actorFormID);
+				RemoveFollowingSlot(i);
 				continue;
 			}
-			
+
 			Actor* actor = static_cast<Actor*>(form);
-			
+
 			// Safety check - verify actor has process manager
 			if (!actor->processManager)
 			{
 				_MESSAGE("CombatStyles: NPC %08X has no process manager - removing from tracking", actor->formID);
-				g_followingNPCs[i].isValid = false;
 				ClearRangedRoleForRider(actorFormID);  // Clear ranged role on removal
+				ClearWeaponStateData(actorFormID);
+				RemoveFollowingSlot(i);
 				continue;
 			}
-			
+
 			// Check if still alive
 			if (actor->IsDead(1))
 			{
-				g_followingNPCs[i].isValid = false;
 				ClearRangedRoleForRider(actorFormID);  // Clear ranged role on death
+				ClearWeaponStateData(actorFormID);
+				RemoveFollowingSlot(i);
 				continue;
 			}
-			
+
 			// Check if still mounted
 			NiPointer<Actor> mount;
 			if (!CALL_MEMBER_FN(actor, GetMount)(mount) || !mount)
 			{
-				g_followingNPCs[i].isValid = false;
-				ClearRangedRoleForRider(actorFormID);  // Clear ranged role on dismount
-				
 				// Rider is off the horse - ClearNPCFollowTarget can't reach the horse
 				// any more, so release it by FormID so it doesn't keep chasing
-				ReleaseHorse(g_followingNPCs[i].mountFormID, true);
+				UInt32 dismountedHorseID = g_followingNPCs[i].mountFormID;
+
+				// Full cleanup (packages, attack-on-sight, ranged role, slot) and
+				// release weapon control - a Ready entry left behind kept re-drawing
+				// the on-foot rider's weapon against the follower AI's sheathe
+				ClearNPCFollowTarget(actor);
+				ReleaseActorWeaponControl(actorFormID, "dismounted");
+				ReleaseHorse(dismountedHorseID, true);
 				continue;
 			}
-			
+
 			// Safety check - verify mount has process manager
 			if (!mount->processManager)
 			{
-				_MESSAGE("CombatStyles: Mount %08X has no process manager - removing NPC %08X from tracking", 
+				_MESSAGE("CombatStyles: Mount %08X has no process manager - removing NPC %08X from tracking",
 					mount->formID, actor->formID);
-				g_followingNPCs[i].isValid = false;
 				ClearRangedRoleForRider(actorFormID);  // Clear ranged role on removal
+				ClearWeaponStateData(actorFormID);
+				RemoveFollowingSlot(i);
 				continue;
 			}
-			
+
+			bool isCompanionActor = IsCompanion(actor);
+
 			// ============================================
 			// CHECK IF RIDER EXITED COMBAT STATE
-			// BUT: Don't clear if player is still in combat and NPC is close
-			// This prevents riders from disengaging when their target dies
+			// Hostile riders re-engage the player if the player is still fighting
+			// nearby. Everyone else (followers, friendly NPCs, or nobody left to
+			// fight) is fully released once out of combat for
+			// CombatExitGracePeriod. Previously, with the player out of combat,
+			// this fell through and kept driving the rider - companions were even
+			// pointed at the PLAYER and had weapons drawn/equipped every update.
 			// ============================================
 			if (!actor->IsInCombat())
 			{
 				// Check if player is still in combat and NPC is within range
 				bool playerInCombat = (g_thePlayer && (*g_thePlayer) && (*g_thePlayer)->IsInCombat());
-				
+
 				float distToPlayer = 9999.0f;
 				if (g_thePlayer && (*g_thePlayer))
 				{
@@ -951,30 +981,40 @@ namespace MountedNPCCombatVR
 					float dy = (*g_thePlayer)->pos.y - actor->pos.y;
 					distToPlayer = sqrt(dx * dx + dy * dy);
 				}
-				
-				// If player is in combat AND NPC is within re-engage distance, re-engage with player
-				// BUT ONLY if NPC is actually hostile to the player!
-				if (playerInCombat && distToPlayer < ReEngageDistance)
+
+				// Re-engage only hostile, non-follower riders while the player still fights nearby
+				bool reEngage = false;
+				if (playerInCombat && distToPlayer < ReEngageDistance && !isCompanionActor)
 				{
-					// ============================================
-					// CRITICAL: CHECK IF NPC IS HOSTILE TO PLAYER
-					// Don't re-engage friendly NPCs (guards, companions, etc.)
-					// ============================================
-					Actor* player = *g_thePlayer;
-					bool isHostileToPlayer = IsActorHostileToActor(actor, player);
-					
-					if (!isHostileToPlayer)
+					reEngage = IsActorHostileToActor(actor, *g_thePlayer);
+				}
+
+				if (!reEngage)
+				{
+					if (g_followingNPCs[i].outOfCombatSince <= 0.0f)
 					{
-						// NPC is NOT hostile to player - don't re-engage, just clear
+						g_followingNPCs[i].outOfCombatSince = currentTime;
+					}
+
+					float outOfCombatFor = currentTime - g_followingNPCs[i].outOfCombatSince;
+					if (outOfCombatFor >= CombatExitGracePeriod)
+					{
 						const char* actorName = CALL_MEMBER_FN(actor, GetReferenceName)();
-						_MESSAGE("CombatStyles: Rider '%s' (%08X) lost combat - NOT hostile to player, clearing follow",
-							actorName ? actorName : "Unknown", actor->formID);
-						
-						ClearWeaponStateData(actor->formID);
+						_MESSAGE("CombatStyles: Rider '%s' (%08X) out of combat for %.1fs - releasing follow and weapon control",
+							actorName ? actorName : "Unknown", actor->formID, outOfCombatFor);
+
+						ReleaseActorWeaponControl(actor->formID, "combat ended");
 						ClearNPCFollowTarget(actor);
 						continue;
 					}
-					
+
+					// Grace period: hold - no packages, no weapon calls
+					g_followingNPCs[i].lastFollowUpdateTime = currentTime;
+					continue;
+				}
+
+				{
+					Actor* player = *g_thePlayer;
 					const char* actorName = CALL_MEMBER_FN(actor, GetReferenceName)();
 					_MESSAGE("CombatStyles: Rider '%s' (%08X) lost combat state but player still fighting (dist: %.0f) - RE-ENGAGING",
 					(actorName ? actorName : "Unknown"), actor->formID, distToPlayer);
@@ -998,9 +1038,14 @@ namespace MountedNPCCombatVR
 					
 					// Continue processing this NPC with player as target
 					// Don't clear follow
+					g_followingNPCs[i].outOfCombatSince = 0.0f;
 				}
 			}
-			
+			else
+			{
+				g_followingNPCs[i].outOfCombatSince = 0.0f;
+			}
+
 			// ============================================
 			// GET THE TARGET FOR THIS NPC
 			// First check the actor's ACTUAL combat target from the game
@@ -1115,8 +1160,9 @@ namespace MountedNPCCombatVR
 						// CRITICAL: Clear weapon state when target dies - allows fresh equip
 						ClearWeaponStateData(actor->formID);
 						
-						// Immediately switch to player if available
-						if (g_thePlayer && (*g_thePlayer) && !(*g_thePlayer)->IsDead(1))
+						// Immediately switch to player if available.
+						// NEVER for followers - they must not be pointed at the player.
+						if (!isCompanionActor && g_thePlayer && (*g_thePlayer) && !(*g_thePlayer)->IsDead(1))
 						{
 							target = *g_thePlayer;
 							g_followingNPCs[i].targetFormID = target->formID;
@@ -1152,6 +1198,14 @@ namespace MountedNPCCombatVR
 			// ============================================
 			if (!target)
 			{
+				// Followers with no valid target: do nothing this update and let
+				// their own AI pick the next enemy (or leave combat -> released above)
+				if (isCompanionActor)
+				{
+					g_followingNPCs[i].lastFollowUpdateTime = currentTime;
+					continue;
+				}
+
 				if (g_thePlayer && (*g_thePlayer))
 				{
 					target = *g_thePlayer;
@@ -1182,7 +1236,7 @@ namespace MountedNPCCombatVR
 			float distanceToTarget = sqrt(dx * dx + dy * dy);
 			
 			// Check if this is a companion
-			bool isCompanion = IsCompanion(actor);
+			bool isCompanion = isCompanionActor;
 			
 			// Use extended distance for companions fighting mounted enemies
 			float maxDistance = isCompanion ? MaxCompanionCombatDistance : MaxCombatDistance;

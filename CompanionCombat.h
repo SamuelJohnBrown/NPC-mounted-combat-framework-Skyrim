@@ -54,9 +54,10 @@ namespace MountedNPCCombatVR
 		UInt32 targetFormID;
 		float lastUpdateTime;
 		float combatStartTime;
+		float outOfCombatSince;  // When IsInCombat() first went false (0 = in combat)
 		bool weaponDrawn;
 		bool isValid;
-		
+
 		void Reset()
 		{
 			companionFormID = 0;
@@ -64,6 +65,7 @@ namespace MountedNPCCombatVR
 			targetFormID = 0;
 			lastUpdateTime = 0;
 			combatStartTime = 0;
+			outOfCombatSince = 0;
 			weaponDrawn = false;
 			isValid = false;
 		}

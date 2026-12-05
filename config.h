@@ -75,6 +75,12 @@ namespace MountedNPCCombatVR {
 	// Forced switches (bow at melee range) use the smaller of this and 1 second.
 	extern float MinWeaponHoldTime;
 
+	// Combat Exit Grace Period - seconds an actor must stay out of combat before the mod
+	// stops all weapon management for it and drops it from weapon/combat tracking.
+	// Covers brief IsInCombat() drops between targets. Followers are never drawn,
+	// sheathed, equipped or unequipped by the mod while out of combat.
+	extern float CombatExitGracePeriod;
+
 	// ============================================
 	// MOUNT ROTATION SETTINGS
 	// ============================================
