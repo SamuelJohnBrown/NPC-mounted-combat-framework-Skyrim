@@ -1040,6 +1040,10 @@ namespace MountedNPCCombatVR
 
 				RemoveMountedProtection(actor);
 				ClearNPCFollowTarget(actor);
+
+				// Drop the weapon state entry too - a Ready entry left behind kept
+				// re-drawing the (now on-foot) rider's weapon every tick
+				ReleaseActorWeaponControl(data->actorFormID, "dismounted");
 				data->Reset();
 
 				// ClearNPCFollowTarget can no longer reach the horse (GetMount fails once
@@ -1070,20 +1074,45 @@ namespace MountedNPCCombatVR
 				LogMountedCombatAIState(actor, mountPtr.get(), data->actorFormID);
 			}
 			
-			// Check if still in combat
+			// ============================================
+			// COMBAT EXIT (with CombatExitGracePeriod)
+			// Brief IsInCombat() drops between targets are ignored. During the
+			// grace period the mod drives nothing for this rider. Once it expires
+			// the rider is fully released: weapon state, follow tracking and
+			// protection. Followers are NOT sheathed by the mod - their own AI
+			// sheathes, and fighting it caused the draw/sheathe loop.
+			// ============================================
 			if (!actor->IsInCombat())
 			{
-				if (data->weaponDrawn)
+				if (data->outOfCombatSince <= 0.0f)
+				{
+					data->outOfCombatSince = currentTime;
+				}
+
+				if ((currentTime - data->outOfCombatSince) < CombatExitGracePeriod)
+				{
+					data->lastUpdateTime = currentTime;
+					continue;
+				}
+
+				_MESSAGE("MountedCombat: NPC %08X out of combat for %.1fs - releasing",
+					data->actorFormID, currentTime - data->outOfCombatSince);
+
+				// Release weapon control FIRST so a Ready entry can't redraw after the sheathe
+				ReleaseActorWeaponControl(data->actorFormID, "combat ended");
+
+				if (data->weaponDrawn && !IsCompanion(actor))
 				{
 					SetWeaponDrawn(actor, false);
 					_MESSAGE("MountedCombat: NPC %08X - combat ended, sheathing weapon", data->actorFormID);
 				}
-				
+
 				RemoveMountedProtection(actor);
 				ClearNPCFollowTarget(actor);
 				data->Reset();
 				continue;
 			}
+			data->outOfCombatSince = 0.0f;
 			
 			// Get current target/threat
 			Actor* target = GetCombatTarget(actor);
@@ -1266,7 +1295,7 @@ namespace MountedNPCCombatVR
 		ResetBowAttackState(formID);
 		ResetRapidFireBowAttack(formID);
 		// ResetMageSpellState(formID);  // Disabled - magic system not implemented yet
-		ClearWeaponStateData(formID);
+		ReleaseActorWeaponControl(formID, "removed from tracking");
 		
 		// ============================================
 		// CRITICAL: Clear the HORSE's movement packages too!

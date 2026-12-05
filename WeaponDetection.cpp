@@ -3,6 +3,7 @@
 #include "Helper.h" // For GetGameTime, GetFullFormIdMine
 #include "MountedCombat.h"  // For DetermineCombatClass, MountedCombatClass
 #include "CombatStyles.h"   // For IsInRangedRole
+#include "CompanionCombat.h"  // For IsCompanion
 #include "config.h"    // For WeaponSwitchDistance, SheatheTransitionTime
 #include "skse64/GameRTTI.h"
 #include "skse64/GameData.h"
@@ -269,6 +270,7 @@ namespace MountedNPCCombatVR
 		WeaponRequest pendingRequest;
 		float stateStartTime;
 		float lastSwitchTime;
+		float lastInCombatTime;  // Last time the actor was seen in combat (creation counts)
 		bool isValid;
 	};
 	
@@ -382,6 +384,7 @@ namespace MountedNPCCombatVR
 			data->pendingRequest = WeaponRequest::None;
 			data->stateStartTime = 0;
 			data->lastSwitchTime = -WeaponSwitchCooldown;  // Use config value
+			data->lastInCombatTime = GetGameTime();  // Allies alerted just before combat get the grace period
 			data->isValid = true;
 			return data;
 		}
@@ -394,6 +397,67 @@ namespace MountedNPCCombatVR
 		TESForm* form = LookupFormByID(formID);
 		if (!form || form->formType != kFormType_Character) return nullptr;
 		return static_cast<Actor*>(form);
+	}
+
+	static WeaponStateData* FindWeaponStateData(UInt32 actorFormID)
+	{
+		for (int i = 0; i < g_weaponStateCount; i++)
+		{
+			if (g_weaponStateData[i].isValid && g_weaponStateData[i].actorFormID == actorFormID)
+			{
+				return &g_weaponStateData[i];
+			}
+		}
+		return nullptr;
+	}
+
+	// ============================================
+	// OUT-OF-COMBAT GATE
+	// Followers: the mod never draws, sheathes, equips or unequips their
+	// weapons outside combat - vanilla follower AI owns that. Fighting it
+	// was the post-combat draw/sheathe (and equip/unequip) loop.
+	// Other actors: refused once they have been out of combat for longer
+	// than CombatExitGracePeriod.
+	// ============================================
+	static bool IsWeaponControlBlocked(Actor* actor, const char* what)
+	{
+		if (!actor) return true;
+
+		float now = GetGameTime();
+		WeaponStateData* data = FindWeaponStateData(actor->formID);
+
+		if (actor->IsInCombat())
+		{
+			if (data) data->lastInCombatTime = now;
+			return false;
+		}
+
+		bool blocked = false;
+		const char* why = "";
+		if (IsCompanion(actor))
+		{
+			blocked = true;
+			why = "follower out of combat";
+		}
+		else if (data && (now - data->lastInCombatTime) >= CombatExitGracePeriod)
+		{
+			blocked = true;
+			why = "out of combat past grace period";
+		}
+
+		if (blocked)
+		{
+			// Rate-limited: callers may retry every update
+			static UInt32 lastLoggedID = 0;
+			static float lastLoggedTime = -100.0f;
+			if (actor->formID != lastLoggedID || (now - lastLoggedTime) >= 10.0f)
+			{
+				lastLoggedID = actor->formID;
+				lastLoggedTime = now;
+				_MESSAGE("WeaponState: Ignored %s for %08X - %s", what, actor->formID, why);
+			}
+		}
+		return blocked;
 	}
 	
 	// ============================================
@@ -665,8 +729,37 @@ namespace MountedNPCCombatVR
 		}
 		
 		float currentTime = GetGameTime();
+
+		// ============================================
+		// COMBAT EXIT
+		// Out of combat past CombatExitGracePeriod: drop the entry without
+		// touching the weapon. Previously a Ready entry re-drew the weapon
+		// every tick forever, fighting the follower AI's own sheathe.
+		// Followers are frozen (no weapon calls at all) during the grace period;
+		// other actors finish any in-progress switch.
+		// ============================================
+		if (actor->IsInCombat())
+		{
+			data->lastInCombatTime = currentTime;
+		}
+		else
+		{
+			float outOfCombatFor = currentTime - data->lastInCombatTime;
+			if (outOfCombatFor >= CombatExitGracePeriod)
+			{
+				_MESSAGE("WeaponState: Actor %08X out of combat for %.1fs - released (no weapon changes)",
+					actor->formID, outOfCombatFor);
+				data->isValid = false;
+				return;
+			}
+			if (IsCompanion(actor))
+			{
+				return;
+			}
+		}
+
 		float timeInState = currentTime - data->stateStartTime;
-		
+
 		switch (data->state)
 		{
 			case WeaponState::Idle:
@@ -771,10 +864,11 @@ namespace MountedNPCCombatVR
 	bool RequestWeaponSwitch(Actor* actor, WeaponRequest request)
 	{
 		if (!actor || request == WeaponRequest::None) return false;
-		
+		if (IsWeaponControlBlocked(actor, "weapon switch")) return false;
+
 		WeaponStateData* data = GetOrCreateWeaponStateData(actor->formID);
 		if (!data) return false;
-		
+
 		// Don't interrupt ongoing transitions
 		if (data->state != WeaponState::Idle && data->state != WeaponState::Ready)
 		{
@@ -854,6 +948,9 @@ namespace MountedNPCCombatVR
 	bool RequestWeaponForDistance(Actor* actor, float distanceToTarget, bool targetIsMounted)
 	{
 		if (!actor) return false;
+
+		// Checked here too: the ranged-role branch below can hand out a bow
+		if (IsWeaponControlBlocked(actor, "distance weapon request")) return false;
 		
 		// ============================================
 		// MAGES NEVER SWITCH WEAPONS - STAFF ONLY
@@ -984,10 +1081,11 @@ namespace MountedNPCCombatVR
 	bool ForceWeaponSwitch(Actor* actor, WeaponRequest request)
 	{
 		if (!actor || request == WeaponRequest::None) return false;
-		
+		if (IsWeaponControlBlocked(actor, "forced weapon switch")) return false;
+
 		WeaponStateData* data = GetOrCreateWeaponStateData(actor->formID);
 		if (!data) return false;
-		
+
 		// Don't interrupt ongoing transitions (animation would look bad)
 		if (data->state == WeaponState::Sheathing || data->state == WeaponState::Equipping || data->state == WeaponState::Drawing)
 		{
@@ -1064,7 +1162,8 @@ namespace MountedNPCCombatVR
 	bool RequestWeaponDraw(Actor* actor)
 	{
 		if (!actor) return false;
-		
+		if (IsWeaponControlBlocked(actor, "weapon draw")) return false;
+
 		WeaponStateData* data = GetOrCreateWeaponStateData(actor->formID);
 		if (!data) return false;
 		
@@ -1084,7 +1183,8 @@ namespace MountedNPCCombatVR
 	bool RequestWeaponSheathe(Actor* actor)
 	{
 		if (!actor) return false;
-		
+		if (IsWeaponControlBlocked(actor, "weapon sheathe")) return false;
+
 		WeaponStateData* data = GetOrCreateWeaponStateData(actor->formID);
 		if (!data) return false;
 		
@@ -1148,6 +1248,22 @@ namespace MountedNPCCombatVR
 				return;
 			}
 		}
+	}
+
+	void ReleaseActorWeaponControl(UInt32 actorFormID, const char* reason)
+	{
+		if (actorFormID == 0) return;
+
+		WeaponStateData* data = FindWeaponStateData(actorFormID);
+		bool hadState = (data != nullptr);
+		if (data)
+		{
+			data->isValid = false;
+			data->pendingRequest = WeaponRequest::None;
+		}
+
+		_MESSAGE("WeaponState: Released %08X (%s)%s", actorFormID, reason ? reason : "unspecified",
+			hadState ? "" : " - had no weapon state");
 	}
 	
 	// ============================================

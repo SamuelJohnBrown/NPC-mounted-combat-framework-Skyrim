@@ -69,6 +69,10 @@ namespace MountedNPCCombatVR
 	
 	// Cleanup
 	void ClearWeaponStateData(UInt32 actorFormID);
+
+	// Stop ALL weapon management for an actor (combat ended, dismounted, untracked).
+	// Data only - makes no game calls, never draws/sheathes/equips. Always logs.
+	void ReleaseActorWeaponControl(UInt32 actorFormID, const char* reason);
 	
 	// ============================================
 	// Weapon Types

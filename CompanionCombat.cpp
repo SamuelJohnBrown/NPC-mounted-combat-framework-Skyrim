@@ -178,6 +178,7 @@ namespace MountedNPCCombatVR
 				g_trackedCompanions[i].targetFormID = 0;
 				g_trackedCompanions[i].lastUpdateTime = 0;
 				g_trackedCompanions[i].combatStartTime = 0;
+				g_trackedCompanions[i].outOfCombatSince = 0;
 				g_trackedCompanions[i].weaponDrawn = false;
 				g_trackedCompanions[i].isValid = true;
 				g_trackedCompanionCount++;
@@ -223,13 +224,13 @@ namespace MountedNPCCombatVR
 						{
 							// Reset bow attack state (fixes stuck bow draw animation)
 							ResetBowAttackState(companion->formID);
-							
-							// Clear weapon switch tracking (allows clean re-equip)
-							ClearWeaponSwitchData(companion->formID);
-							
+
 							// NOTE: Removed Actor_IdleStop and DrawSheatheWeapon calls
 							// These can cause CTD if actor is in bleedout or invalid state
 						}
+
+						// Stop all weapon management (data only - safe even if dead/bleedout)
+						ReleaseActorWeaponControl(companionFormID, "companion unregistered");
 						
 						const char* name = CALL_MEMBER_FN(companion, GetReferenceName)();
 						_MESSAGE("CompanionCombat: Unregistered companion '%s' (%08X) - %s", 
@@ -505,6 +506,27 @@ namespace MountedNPCCombatVR
 				LogCompanionCombatState(companion, "NO LONGER COMPANION - removing from tracking");
 				UnregisterMountedCompanion(companion->formID);
 				continue;
+			}
+
+			// Check if combat is over (with CombatExitGracePeriod). Previously a
+			// companion stayed registered until death/dismount/dismissal, so the
+			// mod kept driving its weapons after combat.
+			if (!companion->IsInCombat())
+			{
+				if (data->outOfCombatSince <= 0.0f)
+				{
+					data->outOfCombatSince = currentTime;
+				}
+				else if ((currentTime - data->outOfCombatSince) >= CombatExitGracePeriod)
+				{
+					LogCompanionCombatState(companion, "OUT OF COMBAT - removing from tracking");
+					UnregisterMountedCompanion(companion->formID);
+					continue;
+				}
+			}
+			else
+			{
+				data->outOfCombatSince = 0.0f;
 			}
 		}
 	}

@@ -194,9 +194,10 @@ namespace MountedNPCCombatVR
 			}
 			else
 			{
-				// No valid player target - just set attack flag, don't send assault alarm
-				npc->flags2 |= Actor::kFlag_kAttackOnSight;
-				_MESSAGE("HorseMountScanner:   COMPANION - no valid player target, just set attack flag");
+				// No valid player target - leave the follower alone. Setting
+				// attack-on-sight here was never cleared (the follower isn't in
+				// follow tracking), leaving it combat-flagged after the fight.
+				_MESSAGE("HorseMountScanner:   COMPANION - no valid player target, leaving follower AI alone");
 			}
 		}
 		else
